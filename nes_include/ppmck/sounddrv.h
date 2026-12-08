@@ -254,6 +254,10 @@ sound_init:
 	jsr	mmc5_sound_init
 	.endif
 
+	.if	SOUND_GENERATOR & __F4A
+	jsr	f4a_sound_init
+	.endif
+
 	.if	SOUND_GENERATOR & __FDS
 	jsr	fds_sound_init
 	.endif
@@ -427,6 +431,11 @@ mmc5_return:
 	lda	<channel_sel
 	cmp	#PTRMMC5+$02		;mmc5は終わりか？
 	bne	mmc5_return		;まだなら戻れ
+	.endif
+
+	.if	SOUND_GENERATOR & __F4A
+	jsr	sound_f4a		;F4A行ってこい
+	jsr	channel_sel_inc
 	.endif
 
 	rts

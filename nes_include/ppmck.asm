@@ -59,7 +59,8 @@ __FDS	=	%00000100
 __MMC5	=	%00001000
 __N106	=	%00010000
 __FME7	=	%00100000
-	db	SOUND_GENERATOR
+__F4A	=	%01000000	;F4A (internal bit, not written into the NSF header)
+	db	SOUND_GENERATOR & %00111111
 	db	0,0,0,0
 LOAD:
 INIT:
@@ -89,6 +90,9 @@ PLAY:
 	.endif
 	.if	SOUND_GENERATOR & __FME7
 	.include	"ppmck/fme7.h"
+	.endif
+	.if	SOUND_GENERATOR & __F4A
+	.include	"ppmck/f4a.h"
 	.endif
 	.include	"ppmck/freqdata.h"
 	.include	"effect.h"

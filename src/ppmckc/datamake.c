@@ -104,6 +104,20 @@ unsigned char *dpcm_data;     // DPCM展開データ
 int dpcm_size = 0;
 int dpcm_reststop = 0;
 
+/* F4A (Famicom 4bit ADPCM) */
+typedef struct {
+  int flag;   // used
+  int raw;    // 1: start/end given by numbers, 0: PVI entry
+  int entry;  // PVI entry number
+  int start;  // raw start (32 byte unit)
+  int end;    // raw end   (32 byte unit)
+  int delta;  // Delta-N (0: default of the PVI)
+  int pan;    // 0..3 (bit0 L, bit1 R)
+} F4ATBL;
+F4ATBL f4a_tbl[_F4A_MAX];
+char *f4a_pvi_name = NULL;
+int f4a_track_num = 0;  // F4Aトラック
+
 #define MAX_DEF 64
 #define SBUF_LEN 1024
 
@@ -192,6 +206,9 @@ enum {
   TOO_MUCH_DEFINE,
   ABNORMAL_MOD_FREQ,
   ABNORMAL_LINE_DIRECTIVE,
+  F4A_DEFINITION_IS_WRONG,
+  F4A_PVI_ERROR,
+  F4A_PAN_VALUE_IS_WRONG,
 };
 
 // エラー文字列
@@ -308,6 +325,12 @@ const char *ErrorlMessage[] = {
     "Abnormal MOD frequency value",
     "#LINEの引数が異常です",
     "Abnormal #LINE parameters",
+    "F4Aサンプル設定に誤りがあります",
+    "F4A sample definition is wrong",
+    "F4AのPVIに問題があります(#F4A-PVIのファイル未指定・PVI2形式でない・番号が範囲外・Delta-Nが0)",
+    "F4A: PVI problem (#F4A-PVI file missing / not PVI2 / entry out of range / Delta-N is 0)",
+    "Pの値が異常です(0-3)",
+    "Abnormal F4A pan value (0-3)",
 };
 
 enum {
@@ -406,6 +429,9 @@ void datamake_init() {
   dpcm_data = NULL;
   dpcm_size = 0;
   dpcm_reststop = 0;
+  MEMCLR(f4a_tbl);
+  f4a_pvi_name = NULL;
+  f4a_track_num = 0;
 
   strcpy(song_name, "Song Name\0");
   strcpy(composer, "Artist\0");
@@ -680,6 +706,8 @@ void getLineStatus(LINE *lptr, int inc_nest) {
       {"#EX-VRC6", _EX_VRC6},
       {"#EX-FME7", _EX_FME7},
       {"#EX-MMC5", _EX_MMC5},
+      {"#EX-F4A", _EX_F4A},
+      {"#F4A-PVI", _F4A_PVI},
       {"#NO-BANKSWITCH", _NO_BANKSWITCH},
       {"#AUTO-BANKSWITCH", _AUTO_BANKSWITCH},
       {"#EFFECT-BANKSWITCH", _EFF_BANKSWITCH},
@@ -689,6 +717,7 @@ void getLineStatus(LINE *lptr, int inc_nest) {
       {"#EFFECT-INCLUDE", _EFFECT_INCLUDE},
       {"#DPCM-RESTSTOP", _DPCM_RESTSTOP},
       {"@DPCM", _SET_DPCM_DATA},
+      {"@F4A", _SET_F4A_DATA},
       {"@MP", _SET_PITCH_MOD},
       {"@EN", _SET_ARPEGGIO},
       {"@EP", _SET_PITCH_ENV},
@@ -866,6 +895,31 @@ void getLineStatus(LINE *lptr, int inc_nest) {
         case _SET_DPCM_DATA:
           setEffectSub(lptr, line, &status_end_flag, 0, _DPCM_MAX,
                        DPCM_DEFINITION_IS_WRONG);
+          break;
+          /* F4Aサンプル登録コマンド */
+        case _SET_F4A_DATA:
+          setEffectSub(lptr, line, &status_end_flag, 0, _F4A_MAX,
+                       F4A_DEFINITION_IS_WRONG);
+          break;
+          /* F4A使用フラグ */
+        case _EX_F4A:
+          sndgen_flag |= BF4A;
+          track_allow_flag |= F4ATRACK;
+          f4a_track_num = 1;
+          break;
+          /* F4A PVIファイル名 */
+        case _F4A_PVI:
+          temp = skipSpaceOld(lptr[line].str);
+          if (*temp == '\"') {
+            temp++;
+            f4a_pvi_name = temp;
+            while (*temp != '\"' && *temp != '\0') temp++;
+            *temp = '\0';
+          } else {
+            f4a_pvi_name = temp;
+            while (*temp != ' ' && *temp != '\t' && *temp != '\0') temp++;
+            *temp = '\0';
+          }
           break;
           /* VRC7音色レジスタ */
         case _SET_VRC7_TONE:
@@ -1909,6 +1963,186 @@ void getDPCM(LINE *lptr) {
     } else if (lptr[line].status == _INCLUDE) {
       getDPCM(lptr[line].inc_ptr);
     }
+  }
+}
+
+
+/*--------------------------------------------------------------
+        F4Aサンプル定義の取得
+        @F4A<n> = { <PVI entry> [, <Delta-N> [, <pan 0-3>]] }
+        @F4A<n> = { A <start lo>,<start hi>,<stop lo>,<stop hi>,<dn lo>,<dn hi> }
+        @F4A<n> = { E <start hi>,<start lo>,<stop hi>,<stop lo>,<dn hi>,<dn lo> }
+        (A / E はFMP v4のA行 / E行と同じ数値の並び。32byte単位)
+--------------------------------------------------------------*/
+void getF4A(LINE *lptr) {
+  int line, no, offset, end_flag, n, num, cnt, kind, k;
+  int vals[8];
+  char *ptr;
+  F4ATBL *tbl;
+
+  for (line = 1; line <= lptr->line; line++) {
+    if (lptr[line].status == _SET_F4A_DATA) {
+      no = lptr[line].param;
+      ptr = lptr[line].str;
+      ptr++;  // '{'の分を飛ばす
+      tbl = &f4a_tbl[no];
+      if (tbl->flag != 0) {
+        dispWarning(THIS_NUMBER_IS_ALREADY_USED, lptr[line].filename,
+                    lptr[line].line);
+      }
+      memset(tbl, 0, sizeof(F4ATBL));
+      tbl->pan = 3;
+      offset = 0;
+      end_flag = 0;
+      n = 0;
+      kind = 0;  // 0:PVI entry  'A'/'E':numbers
+      while (end_flag == 0) {
+        ptr = skipSpace(ptr);
+        if (*ptr == '}') {
+          int ok = 0;
+          if (kind == 0 && n >= 1 && n <= 3) {
+            tbl->raw = 0;
+            tbl->entry = vals[0];
+            tbl->delta = (n > 1) ? vals[1] : 0;
+            tbl->pan = (n > 2) ? vals[2] : 3;
+            ok = 1;
+          } else if (kind != 0 && n == 6) {
+            tbl->raw = 1;
+            if (kind == 'A') {
+              tbl->start = vals[0] | (vals[1] << 8);
+              tbl->end = vals[2] | (vals[3] << 8);
+              tbl->delta = vals[4] | (vals[5] << 8);
+            } else {
+              tbl->start = vals[1] | (vals[0] << 8);
+              tbl->end = vals[3] | (vals[2] << 8);
+              tbl->delta = vals[5] | (vals[4] << 8);
+            }
+            ok = 1;
+          }
+          if (ok) {
+            tbl->flag = 1;
+            line += offset;
+          } else {
+            dispError(F4A_DEFINITION_IS_WRONG, lptr[line].filename,
+                      lptr[line].line);
+          }
+          end_flag = 1;
+        } else if (*ptr == '\0') {
+          offset++;
+          if (line + offset <= lptr->line &&
+              (lptr[line + offset].status & _SAME_LINE) == _SAME_LINE) {
+            ptr = lptr[line + offset].str;
+          } else {
+            dispError(F4A_DEFINITION_IS_WRONG, lptr[line].filename,
+                      lptr[line].line);
+            end_flag = 1;
+          }
+        } else if (n == 0 && kind == 0 &&
+                   (*ptr == 'A' || *ptr == 'a' || *ptr == 'E' || *ptr == 'e') &&
+                   !isalnum((unsigned char)ptr[1])) {
+          kind = toupper((unsigned char)*ptr);
+          ptr++;
+        } else {
+          num = Asc2Int(ptr, &cnt);
+          if (cnt == 0 || n >= 8) {
+            dispError(F4A_DEFINITION_IS_WRONG, lptr[line + offset].filename,
+                      lptr[line + offset].line);
+            end_flag = 1;
+          } else {
+            k = n;
+            if (kind != 0 && (num < 0 || num > 255)) {
+              dispError(F4A_DEFINITION_IS_WRONG, lptr[line + offset].filename,
+                        lptr[line + offset].line);
+              end_flag = 1;
+            }
+            if (kind == 0 && ((k == 0 && (num < 0 || num > 127)) ||
+                              (k == 1 && (num < 0 || num > 0xffff)) ||
+                              (k == 2 && (num < 0 || num > 3)))) {
+              dispError(F4A_DEFINITION_IS_WRONG, lptr[line + offset].filename,
+                        lptr[line + offset].line);
+              end_flag = 1;
+            }
+            vals[n++] = num;
+            ptr += cnt;
+          }
+        }
+        ptr = skipSpace(ptr);
+        if (*ptr == ',') ptr++;
+      }
+    } else if (lptr[line].status == (_SET_F4A_DATA | _SAME_LINE)) {
+      dispError(F4A_DEFINITION_IS_WRONG, lptr[line].filename, lptr[line].line);
+    } else if (lptr[line].status == _INCLUDE) {
+      getF4A(lptr[line].inc_ptr);
+    }
+  }
+}
+
+/*--------------------------------------------------------------
+        PVIファイルの読み込み(PVI2形式か確認する)
+--------------------------------------------------------------*/
+unsigned char *readPVI(char *name) {
+  FILE *fp;
+  long size;
+  unsigned char *buf;
+
+  if (name == NULL) return NULL;
+  fp = openDmc(name);
+  if (fp == NULL) return NULL;
+  fseek(fp, 0, SEEK_END);
+  size = ftell(fp);
+  fseek(fp, 0, SEEK_SET);
+  if (size < 0x210) {
+    fclose(fp);
+    return NULL;
+  }
+  buf = malloc(size);
+  if (fread(buf, 1, size, fp) != (size_t)size || memcmp(buf, "PVI2", 4) != 0) {
+    free(buf);
+    fclose(fp);
+    return NULL;
+  }
+  fclose(fp);
+  return buf;
+}
+
+/*--------------------------------------------------------------
+        F4Aサンプル情報表の書き込み(1サンプル8byte)
+        +0 start u16, +2 end u16, +4 Delta-N u16, +6 予約, +7 pan(bit7 L, bit6 R)
+--------------------------------------------------------------*/
+void writeF4A(FILE *fp, const unsigned char *pvi) {
+  int i, max = -1;
+  int start, end, delta, def_delta, count;
+
+  for (i = 0; i < _F4A_MAX; i++) {
+    if (f4a_tbl[i].flag) max = i;
+  }
+  fprintf(fp, "\nf4a_info:\n");
+  if (max < 0) {
+    fprintf(fp, "\tdb\t0,0,0,0,0,0,0,0\n");
+    return;
+  }
+  def_delta = pvi ? (pvi[8] | (pvi[9] << 8)) : 0;
+  count = pvi ? pvi[11] : 0;
+  for (i = 0; i <= max; i++) {
+    start = end = delta = 0;
+    if (f4a_tbl[i].flag) {
+      if (f4a_tbl[i].raw) {
+        start = f4a_tbl[i].start;
+        end = f4a_tbl[i].end;
+      } else if (pvi != NULL && f4a_tbl[i].entry < count) {
+        const unsigned char *t = &pvi[0x10 + 4 * f4a_tbl[i].entry];
+        start = t[0] | (t[1] << 8);
+        end = t[2] | (t[3] << 8);
+      } else {
+        dispError(F4A_PVI_ERROR, NULL, 0);
+      }
+      delta = f4a_tbl[i].delta ? f4a_tbl[i].delta : def_delta;
+      if (delta == 0) dispError(F4A_PVI_ERROR, NULL, 0);
+    }
+    fprintf(fp, "\tdb\t$%02x,$%02x,$%02x,$%02x,$%02x,$%02x,$00,$%02x\n",
+            start & 0xff, (start >> 8) & 0xff, end & 0xff, (end >> 8) & 0xff,
+            delta & 0xff, (delta >> 8) & 0xff,
+            ((f4a_tbl[i].pan & 1) ? 0x80 : 0) | ((f4a_tbl[i].pan & 2) ? 0x40 : 0));
   }
 }
 
@@ -3870,7 +4104,7 @@ CMD *analyzeData(int trk, CMD *cmd, LINE *lptr) {
     {"g", _NOTE_G, (ALLTRACK)},
     {"a", _NOTE_A, (ALLTRACK)},
     {"b", _NOTE_B, (ALLTRACK)},
-    {"@n", _KEY, (ALLTRACK & ~DPCMTRACK & ~VRC7TRACK & ~N106TRACK)},
+    {"@n", _KEY, (ALLTRACK & ~DPCMTRACK & ~VRC7TRACK & ~N106TRACK & ~F4ATRACK)},
     {"n", _NOTE, (ALLTRACK)},
     {"w", _WAIT, (ALLTRACK)},
     {"@t", _TEMPO2, (ALLTRACK)},
@@ -3883,17 +4117,18 @@ CMD *analyzeData(int trk, CMD *cmd, LINE *lptr) {
     {"v-", _VOL_MINUS, (ALLTRACK & ~DPCMTRACK)},
     {"v", _VOLUME, (ALLTRACK & ~DPCMTRACK)},
     {"NB", _NEW_BANK, (ALLTRACK)},
-    {"EPOF", _EP_OFF, (ALLTRACK & ~DPCMTRACK)},
-    {"EP", _EP_ON, (ALLTRACK & ~DPCMTRACK)},
-    {"ENOF", _EN_OFF, (ALLTRACK & ~DPCMTRACK)},
-    {"EN", _EN_ON, (ALLTRACK & ~DPCMTRACK)},
-    {"MPOF", _LFO_OFF, (ALLTRACK & ~DPCMTRACK)},
-    {"MP", _LFO_ON, (ALLTRACK & ~DPCMTRACK)},
+    {"EPOF", _EP_OFF, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
+    {"EP", _EP_ON, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
+    {"ENOF", _EN_OFF, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
+    {"EN", _EN_ON, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
+    {"MPOF", _LFO_OFF, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
+    {"MP", _LFO_ON, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
 
     {"SMOF", _SMOOTH_OFF, (TRACK(0) | TRACK(1) | TRACK(2))},
     {"SM", _SMOOTH_ON, (TRACK(0) | TRACK(1) | TRACK(2))},
 
     {"PS", _PITCH_SHIFT, (TRACK(0) | TRACK(1) | TRACK(2))},
+    {"P", _F4A_PAN, (F4ATRACK)},
     {"_", _PORTAMENT, (TRACK(0) | TRACK(1) | TRACK(2))},
 
     {"EH", _HARD_ENVELOPE,
@@ -3902,18 +4137,18 @@ CMD *analyzeData(int trk, CMD *cmd, LINE *lptr) {
     {"MH", _MH_ON, (FMTRACK)},
     {"MF", _FDS_MODFREQ, (FMTRACK)},
     {"OP", _VRC7_TONE, (VRC7TRACK)},
-    {"SDQR", _SELF_DELAY_QUEUE_RESET, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK)},
-    {"SDOF", _SELF_DELAY_OFF, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK)},
-    {"SD", _SELF_DELAY_ON, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK)},
+    {"SDQR", _SELF_DELAY_QUEUE_RESET, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK & ~F4ATRACK)},
+    {"SDOF", _SELF_DELAY_OFF, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK & ~F4ATRACK)},
+    {"SD", _SELF_DELAY_ON, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK & ~F4ATRACK)},
     {"SA", _SHIFT_AMOUNT, (N106TRACK)},
-    {"D", _DETUNE, (ALLTRACK & ~DPCMTRACK)},
+    {"D", _DETUNE, (ALLTRACK & ~DPCMTRACK & ~F4ATRACK)},
     {"K", _TRANSPOSE, (ALLTRACK & ~NOISETRACK & ~DPCMTRACK)},
     {"M", _SUN5B_HARD_SPEED, (FME7TRACK)},
     {"S", _SUN5B_HARD_ENV, (FME7TRACK)},
     {"N", _SUN5B_NOISE_FREQ, (FME7TRACK)},
     {"@q", _QUONTIZE2, (ALLTRACK)},
-    {"@vr", _REL_ENV, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK)},
-    {"@v", _ENVELOPE, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK)},
+    {"@vr", _REL_ENV, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK & ~F4ATRACK)},
+    {"@v", _ENVELOPE, (ALLTRACK & ~TRACK(2) & ~DPCMTRACK & ~F4ATRACK)},
     {"@@r", _REL_ORG_TONE,
      (TRACK(0) | TRACK(1) | FMTRACK | VRC7TRACK | VRC6PLSTRACK | N106TRACK |
       MMC5PLSTRACK | FME7TRACK)},
@@ -3921,7 +4156,8 @@ CMD *analyzeData(int trk, CMD *cmd, LINE *lptr) {
      (TRACK(0) | TRACK(1) | FMTRACK | VRC7TRACK | VRC6PLSTRACK | N106TRACK |
       MMC5PLSTRACK | FME7TRACK)},
     {"@", _TONE,
-     (TRACK(0) | TRACK(1) | VRC6PLSTRACK | MMC5PLSTRACK | FME7TRACK)},
+     (TRACK(0) | TRACK(1) | VRC6PLSTRACK | MMC5PLSTRACK | FME7TRACK |
+      F4ATRACK)},
     {"s", _SWEEP, (TRACK(0) | TRACK(1) | FMTRACK)},
     {"&", _SLAR, (ALLTRACK)},
     {"y", _DATA_WRITE, (ALLTRACK)},
@@ -4129,13 +4365,29 @@ CMD *analyzeData(int trk, CMD *cmd, LINE *lptr) {
                         lptr[line].line);
             }
             break;
+          case _F4A_PAN: /* F4A pan (P0-3) */
+            ptr = setCommandBuf(1, cmd, mml[i].num, ptr, lptr[line].line,
+                                mml[i].enable & (1 << trk));
+            if ((mml[i].enable & (1 << trk)) != 0) {
+              if (cmd->param[0] < 0 || cmd->param[0] > 3) {
+                dispError(F4A_PAN_VALUE_IS_WRONG, lptr[line].filename,
+                          lptr[line].line);
+                cmd->cmd = 0;
+                cmd->line = 0;
+              }
+            } else {
+              dispError(UNUSE_COMMAND_IN_THIS_TRACK, lptr[line].filename,
+                        lptr[line].line);
+            }
+            break;
           case _TONE: /* 音色切り替え */
             ptr = setCommandBuf(1, cmd, mml[i].num, ptr, lptr[line].line,
                                 mml[i].enable & (1 << trk));
             if ((mml[i].enable & (1 << trk)) != 0) {
               // vrc6用に制限を外す(内蔵矩形波、MMC5は@3まで)
               // if( cmd->param[0] < 0 || cmd->param[0] > 3 ) {
-              if (cmd->param[0] < 0 || cmd->param[0] > 7) {
+              if (cmd->param[0] < 0 ||
+                  cmd->param[0] > (((1 << trk) & F4ATRACK) ? 127 : 7)) {
                 dispError(ABNORMAL_TONE_NUMBER, lptr[line].filename,
                           lptr[line].line);
                 cmd->cmd = 0;
@@ -5225,6 +5477,11 @@ void putLengthAndWait(FILE *fp, int wait_com_no, const int len,
   }
 }
 
+/* F4A (as FMP v4's ADPCM part): only the end of a gate time (q) stops the sample.
+   A plain rest / note end writes nothing, so the F4A track gets wait ($f4)
+   where the other tracks get rest ($fc). */
+static int restCmd(void) { return (mml_trk == BF4ATRACK) ? MCK_WAIT : MCK_REST; }
+
 typedef struct {
   GATE_Q gate_q;
   int env;  // 現在の通常の(キーオンのときの)エンベロープ番号or音量
@@ -5250,6 +5507,7 @@ typedef struct {
   int sun5b_nf;
   int hwenv;
   int sun5b_hwenv;
+  int f4a_pan;  // F4A pan (register value, bit0 = set)
 
   int last_smooth;
   int last_lfo;
@@ -5263,6 +5521,7 @@ typedef struct {
   int last_sun5b_nf;
   int last_hwenv;
   int last_sun5b_hwenv;
+  int last_f4a_pan;
 
 } PLAYSTATE;
 
@@ -5298,6 +5557,7 @@ void defaultPlayState(PLAYSTATE *ps) {
 
   ps->hwenv = ps->last_hwenv = -1;
   ps->sun5b_hwenv = ps->last_sun5b_hwenv = -1;
+  ps->f4a_pan = ps->last_f4a_pan = -1;
 }
 
 /*--------------------------------------------------------------
@@ -5308,6 +5568,15 @@ void defaultPlayState(PLAYSTATE *ps) {
 void putReleaseEffect(FILE *fp, const int left_time, const CMD *cmd,
                       PLAYSTATE *ps) {
   int note = MCK_REST;  //デフォルトは残り時間は休符でつなぐ
+
+  if (mml_trk == BF4ATRACK) {
+    /* key on: gate end = rest (the driver RESETs), already off: wait */
+    if (left_time != 0) {
+      putAsm(fp, (ps->key_pressed != 0) ? MCK_REST : MCK_WAIT);
+      putLengthAndWait(fp, MCK_WAIT, left_time, cmd);
+    }
+    return;
+  }
 
   //二重キーオフチェック
   if (ps->key_pressed == 0) {
@@ -5702,6 +5971,12 @@ void flushEffects(FILE *fp, PLAYSTATE *pps) {
     putAsm(fp, pps->sun5b_nf);
     pps->last_sun5b_nf = pps->sun5b_nf;
   }
+  // F4A PAN
+  if (pps->last_f4a_pan != pps->f4a_pan) {
+    putAsm(fp, MCK_SET_F4A_PAN);
+    putAsm(fp, pps->f4a_pan);
+    pps->last_f4a_pan = pps->f4a_pan;
+  }
   // SUN5B_HWENV
   if (pps->last_sun5b_hwenv != pps->hwenv) {
     putAsm(fp, MCK_SUN5B_HARD_ENV);
@@ -6031,6 +6306,11 @@ void developeData(FILE *fp, const int trk, CMD *const cmdtop, LINE *lptr) {
                 ps.hwenv = ((cmd->param[0] & 1) << 6) | (cmd->param[1] & 0x3f);
               cmd++;
               break;
+            case _F4A_PAN:
+              ps.f4a_pan = 0x01 | ((cmd->param[0] & 1) ? 0x80 : 0) |
+                           ((cmd->param[0] & 2) ? 0x40 : 0);
+              cmd++;
+              break;
             case _TONE:
               ps.tone = cmd->param[0] | 0x80;
               cmd++;
@@ -6225,6 +6505,11 @@ void developeData(FILE *fp, const int trk, CMD *const cmdtop, LINE *lptr) {
             ps.hwenv = ((cmd->param[0] & 1) << 6) | (cmd->param[1] & 0x3f);
           cmd++;
           break;
+        case _F4A_PAN:
+          ps.f4a_pan = 0x01 | ((cmd->param[0] & 1) ? 0x80 : 0) |
+                       ((cmd->param[0] & 2) ? 0x40 : 0);
+          cmd++;
+          break;
         case _TONE:
           ps.tone = cmd->param[0] | 0x80;
           cmd++;
@@ -6273,8 +6558,8 @@ void developeData(FILE *fp, const int trk, CMD *const cmdtop, LINE *lptr) {
             dispWarning(FRAME_LENGTH_IS_0, cmdtemp.filename, cmdtemp.line);
             break;
           }
-          putAsm(fp, MCK_REST);
-          putLengthAndWait(fp, MCK_REST, delta_time, &cmdtemp);
+          putAsm(fp, restCmd());
+          putLengthAndWait(fp, restCmd(), delta_time, &cmdtemp);
           ps.key_pressed = 0;
         } break;
         case _WAIT: {
@@ -6607,7 +6892,7 @@ void developeData(FILE *fp, const int trk, CMD *const cmdtop, LINE *lptr) {
 
       fprintf(fp, "\n%s:\n", loop_point_label);
       putAsm_pos = 0;
-      putAsm(fp, MCK_REST);
+      putAsm(fp, restCmd());
       putAsm(fp, 0xff);
     } else {
       track_count[mml_idx][trk][1].cnt = cmd->lcnt;
@@ -6722,6 +7007,7 @@ int data_make(void) {
     pmod_len += getPitchMod(line_ptr[mml_idx]);
     arpe_len += getArpeggio(line_ptr[mml_idx]);
     getDPCM(line_ptr[mml_idx]);
+    getF4A(line_ptr[mml_idx]);
     fm_len += getFMTone(line_ptr[mml_idx]);
     vrc7_len += getVRC7Tone(line_ptr[mml_idx]);
     vrc7_len += getVRC7HRTone(line_ptr[mml_idx]);
@@ -6871,6 +7157,21 @@ int data_make(void) {
     writeDPCM(fp, dpcm_tbl, "dpcm_data", dpcm_max);
     writeDPCMSample(fp);
 
+    /* F4A sample info table */
+    if (f4a_track_num) {
+      unsigned char *pvi = readPVI(f4a_pvi_name);
+      if (pvi == NULL) {
+        int need = 0;
+        for (i = 0; i < _F4A_MAX; i++) {
+          if (f4a_tbl[i].flag && (!f4a_tbl[i].raw || f4a_tbl[i].delta == 0))
+            need = 1;
+        }
+        if (need) dispError(F4A_PVI_ERROR, NULL, 0);
+      }
+      writeF4A(fp, pvi);
+      free(pvi);
+    }
+
     // MMLファイル書き込み
     if (include_flag != 0) {
       fprintf(fp, "\t.include\t\"%s\"\n", out_name);
@@ -6910,6 +7211,7 @@ int data_make(void) {
     for (i = BFME7TRACK; i < BFME7TRACK + fme7_track_num; i++) trk_flag[i] = 1;
   if (mmc5_track_num)
     for (i = BMMC5TRACK; i < BMMC5TRACK + mmc5_track_num; i++) trk_flag[i] = 1;
+  if (f4a_track_num) trk_flag[BF4ATRACK] = 1;
 
   fprintf(fp, "\t.bank\t0\n");
   fprintf(fp, "\t.if TOTAL_SONGS > 1\n");
@@ -7010,6 +7312,8 @@ int data_make(void) {
     track_ptr += fme7_track_num;
     fprintf(fp, "PTRMMC5\t\tequ\t%2d\n", track_ptr);
     track_ptr += mmc5_track_num;
+    fprintf(fp, "PTRF4A\t\tequ\t%2d\n", track_ptr);
+    track_ptr += f4a_track_num;
     fprintf(fp, "PTR_TRACK_END\t\tequ\t%2d\n", track_ptr);
 
     // fprintf( fp, "INITIAL_WAIT_FRM\t\tequ\t%2d\n", 0x26);

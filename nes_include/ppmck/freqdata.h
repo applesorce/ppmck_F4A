@@ -73,5 +73,8 @@ freq_vector_table:
 	.if	SOUND_GENERATOR & __MMC5
 	db	$00,0,$00,0				; ab
 	.endif
+	.if	SOUND_GENERATOR & __F4A
+	db	$00,0					; c
+	.endif
 
 

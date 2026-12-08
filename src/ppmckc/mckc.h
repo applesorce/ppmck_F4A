@@ -68,6 +68,8 @@ typedef struct st_line {
 #define _EFF_BANKSWITCH 23
 #define _DEFINE 24
 #define _LINE 25
+#define _EX_F4A 26
+#define _F4A_PVI 27
 
 #define _SET_EFFECT 0x20
 #define _SET_TONE 0x21
@@ -82,12 +84,13 @@ typedef struct st_line {
 #define _SET_HARD_EFFECT 0x2A
 #define _SET_EFFECT_WAVE 0x2B
 #define _SET_VRC7_NTONE 0x2C
+#define _SET_F4A_DATA 0x2D
 #define _TRACK 0x40
 #define _SAME_LINE 0x80000000
 
-// internal   dpcm    FDS  VRC7  VRC6 namco106 FME7 MMC5
-#define _TRACK_MAX (4 + 1 + 1 + 6 + 3 + 8 + 3 + 2)
-#define _TRACK_STR "ABCDEFGHIJKLMNOPQRSTUVWXYZab\0"
+// internal   dpcm    FDS  VRC7  VRC6 namco106 FME7 MMC5 F4A
+#define _TRACK_MAX (4 + 1 + 1 + 6 + 3 + 8 + 3 + 2 + 1)
+#define _TRACK_STR "ABCDEFGHIJKLMNOPQRSTUVWXYZabc\0"
 
 #define BTRACK(a) (a)
 #define BNOISETRACK BTRACK(3)
@@ -99,6 +102,7 @@ typedef struct st_line {
 #define BN106TRACK BTRACK(15)
 #define BFME7TRACK BTRACK(23)
 #define BMMC5TRACK BTRACK(26)
+#define BF4ATRACK BTRACK(28)
 
 #define TRACK(a) (1 << (a))
 
@@ -119,17 +123,19 @@ typedef struct st_line {
 #define FME7TRACK \
   (TRACK(BFME7TRACK + 2) | TRACK(BFME7TRACK + 1) | TRACK(BFME7TRACK))
 #define MMC5TRACK (TRACK(BMMC5TRACK + 1) | TRACK(BMMC5TRACK))
+#define F4ATRACK TRACK(BF4ATRACK)
 #define MMC5PLSTRACK (TRACK(BMMC5TRACK + 1) | TRACK(BMMC5TRACK))
 
 #define ALLTRACK 0xffffffff
 
-#define NOSLAR_TRACK (FME7TRACK | FMTRACK)
+#define NOSLAR_TRACK (FME7TRACK | FMTRACK | F4ATRACK)
 
 #define _PITCH_MOD_MAX 64
 #define _PITCH_ENV_MAX 128
 #define _ENVELOPE_MAX 128
 #define _TONE_MAX 128
 #define _DPCM_MAX 64
+#define _F4A_MAX 128
 #define _ARPEGGIO_MAX 128
 #define _FM_TONE_MAX 128
 #define _N106_TONE_MAX 128
@@ -250,6 +256,8 @@ enum {
 
   _FDS_MODFREQ,
 
+  _F4A_PAN,
+
   _REST = 0xfc,
   _NOP = 0xfe,
   _TRACK_END = 0xff
@@ -278,11 +286,13 @@ typedef struct {
 #define BMMC5 0x08
 #define BNAMCO106 0x10
 #define BFME7 0x20
+#define BF4A 0x40 /* internal bit: not written into the NSF header */
 
 enum { EFTBL_END = 0xffff, EFTBL_LOOP = 0xfffe };
 
 enum {
   MCK_REPEAT_END = 0xa0,
+  MCK_SET_F4A_PAN = 0xe5,
   MCK_REPEAT_ESC = 0xa1,
   MCK_SET_FDS_MODFREQ = 0xe6,
   MCK_PITCH_SHIFT = 0xe7,
