@@ -44,10 +44,10 @@ jobs:
           cp bin/nesasm.exe bin/pceas.exe bin/ppmckc.exe dist/bin/
           for exe in dist/bin/*.exe; do
             for dll in $(objdump -p $exe | awk '/DLL Name/{print $3}'); do
-              [ -f /mingw64/bin/$dll ] && cp -n /mingw64/bin/$dll dist/bin/
+              if [ -f /mingw64/bin/$dll ]; then cp -n /mingw64/bin/$dll dist/bin/; fi
             done
           done
-          echo "bundled DLLs:"; ls dist/bin/*.dll
+          echo "bundled:"; ls dist/bin
           cp -a nes_include README.md CHANGELOG.md ppmck-ja.txt dist/
           cd dist && zip -r ../ppmck-windows-x64.zip *
       - uses: actions/upload-artifact@v4
