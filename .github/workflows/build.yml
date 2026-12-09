@@ -34,17 +34,21 @@ jobs:
             mingw-w64-x86_64-gcc
       - name: Build
         run: |
-          ( make -C src/nesasm -f Makefile.win RM="rm -f" CFLAGS="-O2 -Wall -Wno-error=int-conversion -Wno-int-conversion" && make -C src/ppmckc EXESFX=.exe && ls bin ) > build.log 2>&1 || {
-            grep -E "error:|\*\*\*|undefined reference|fatal|No rule" build.log | head -15 | while read -r l; do echo "::error::$l"; done
+          ( make -C src/nesasm -f Makefile.win RM="rm -f" && make -C src/ppmckc EXESFX=.exe && ls bin ) > build.log 2>&1 || {
+            grep -E "error:|\*\*\*|undefined reference|fatal|No rule" build.log | head -15 | while read -r l; do echo "::error::$l"; done || true
+            echo "::error::build log tail: $(tail -5 build.log | tr '\n' ' ')"
             exit 1
           }
       - name: Package
         run: |
           mkdir -p dist/bin
           cp bin/nesasm.exe bin/pceas.exe bin/ppmckc.exe dist/bin/
-          for exe in dist/bin/*.exe; do
-            for dll in $(objdump -p $exe | awk '/DLL Name/{print $3}'); do
-              if [ -f /mingw64/bin/$dll ]; then cp -n /mingw64/bin/$dll dist/bin/; fi
+          for pass in 1 2 3; do
+            for f in dist/bin/*.exe dist/bin/*.dll; do
+              [ -f "$f" ] || continue
+              for dll in $(objdump -p "$f" | awk '/DLL Name/{print $3}'); do
+                if [ -f "/mingw64/bin/$dll" ]; then cp -n "/mingw64/bin/$dll" dist/bin/; fi
+              done
             done
           done
           echo "bundled:"; ls dist/bin
