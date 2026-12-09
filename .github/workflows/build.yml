@@ -34,9 +34,10 @@ jobs:
             mingw-w64-x86_64-gcc
       - name: Build
         run: |
-          make -C src/nesasm -f Makefile.win RM="rm -f"
-          make -C src/ppmckc EXESFX=.exe
-          ls bin
+          ( make -C src/nesasm -f Makefile.win RM="rm -f" && make -C src/ppmckc EXESFX=.exe && ls bin ) > build.log 2>&1 || {
+            grep -E -i "error|undefined|No rule|not found|\*\*\*" build.log | head -15 | while read -r l; do echo "::error::$l"; done
+            exit 1
+          }
       - name: Package
         run: |
           mkdir -p dist/bin
