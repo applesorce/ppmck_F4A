@@ -34,14 +34,20 @@ jobs:
             mingw-w64-x86_64-gcc
       - name: Build
         run: |
-          ( make -C src/nesasm -f Makefile.win RM="rm -f" && make -C src/ppmckc EXESFX=.exe && ls bin ) > build.log 2>&1 || {
-            grep -E -i "error|undefined|No rule|not found|\*\*\*" build.log | head -15 | while read -r l; do echo "::error::$l"; done
+          ( make -C src/nesasm -f Makefile.win RM="rm -f" CFLAGS="-O2 -Wall -Wno-error=int-conversion -Wno-int-conversion" && make -C src/ppmckc EXESFX=.exe && ls bin ) > build.log 2>&1 || {
+            grep -E "error:|\*\*\*|undefined reference|fatal|No rule" build.log | head -15 | while read -r l; do echo "::error::$l"; done
             exit 1
           }
       - name: Package
         run: |
           mkdir -p dist/bin
           cp bin/nesasm.exe bin/pceas.exe bin/ppmckc.exe dist/bin/
+          for exe in dist/bin/*.exe; do
+            for dll in $(objdump -p $exe | awk '/DLL Name/{print $3}'); do
+              [ -f /mingw64/bin/$dll ] && cp -n /mingw64/bin/$dll dist/bin/
+            done
+          done
+          echo "bundled DLLs:"; ls dist/bin/*.dll
           cp -a nes_include README.md CHANGELOG.md ppmck-ja.txt dist/
           cd dist && zip -r ../ppmck-windows-x64.zip *
       - uses: actions/upload-artifact@v4
